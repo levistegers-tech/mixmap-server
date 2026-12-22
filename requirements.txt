@@ -1,0 +1,5 @@
+flask
+gunicorn
+shazamio
+yt-dlp
+requests
