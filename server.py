@@ -1,0 +1,182 @@
+import asyncio, difflib, glob, re, subprocess, tempfile, unicodedata
+from urllib.parse import urlparse, urljoin
+import numpy as np
+import requests, yt_dlp
+from flask import Flask, request, jsonify
+from shazamio import Shazam
+
+app = Flask(__name__)
+
+@app.after_request
+def cors(r):
+    r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+@app.get('/')
+@app.get('/health')
+def health():
+    return jsonify(ok=True)
+
+def download(url, d):
+    try:
+        with yt_dlp.YoutubeDL({'outtmpl': d + '/v.%(ext)s', 'quiet': True, 'socket_timeout': 20, 'max_filesize': 60_000_000}) as y:
+            y.download([url])
+        return glob.glob(d + '/v.*')[0], 'TikTok'
+    except Exception:
+        j = requests.get('https://www.tikwm.com/api/', params={'url': url}, timeout=30).json()
+        video = urljoin('https://www.tikwm.com', j['data']['play'])
+        r = requests.get(video, timeout=60)
+        r.raise_for_status()
+        with open(d + '/v.mp4', 'wb') as f:
+            f.write(r.content)
+        return d + '/v.mp4', 'TikWM'
+
+def length_of(path):
+    return float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', path]))
+
+def estimate(url):
+    raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', url, '-ac', '1', '-ar', '11025', '-f', 'f32le', '-'], capture_output=True, timeout=30).stdout
+    x = np.frombuffer(raw, np.float32)
+    spec = np.array([np.log1p(np.abs(np.fft.rfft(x[i:i + 1024] * np.hanning(1024)))) for i in range(0, len(x) - 1024, 128)])
+    on = np.maximum(np.diff(spec, axis=0), 0).sum(1)
+    on -= on.mean()
+    lags = np.arange(29, 74)
+    ac = np.array([np.dot(on[:-l], on[l:]) for l in lags])
+    return round(60 * 11025 / 128 / int(lags[ac.argmax()]))
+
+def add_bpm(song):
+    if song.get('bpm'):
+        return song
+    try:
+        q = re.sub(r'\(.*?\)', '', song['t']) + ' ' + song['a'].split(',')[0]
+        h = requests.get('https://api.deezer.com/search', params={'q': q, 'limit': 1}, timeout=8).json()['data'][0]
+        bpm = requests.get(f"https://api.deezer.com/track/{h['id']}", timeout=8).json().get('bpm')
+        if bpm:
+            song['bpm'] = round(bpm)
+        else:
+            song.update(bpm=estimate(h['preview']), est=True)
+    except Exception as e:
+        app.logger.warning('BPM: %r', e)
+    return song
+
+def ocr(img):
+    out = subprocess.run(['tesseract', img, '-', '--psm', '11', 'tsv'], capture_output=True, text=True, timeout=90).stdout
+    words = []
+    for row in out.split('\n')[1:]:
+        c = row.split('\t')
+        if len(c) == 12 and c[11].strip() and float(c[10]) > 30:
+            x, y, w, h = map(int, c[6:10])
+            words.append({'x': x, 'r': x + w, 'y': y + h / 2, 'h': h, 's': c[11]})
+    return words
+
+def lines(words):
+    rows = []
+    for w in sorted(words, key=lambda w: w['y']):
+        if rows and abs(w['y'] - rows[-1][-1]['y']) < 22:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    return [(r[0]['y'], ' '.join(w['s'] for w in sorted(r, key=lambda w: w['x']))) for r in rows]
+
+def read_key(img, right, y):
+    crop = img + '.key.png'
+    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-i', img, '-vf', f'crop=85:46:{int(right) - 150}:{int(y) + 33},scale=340:-1', crop], check=True)
+    text = subprocess.run(['tesseract', crop, '-', '--psm', '7'], capture_output=True, text=True, timeout=30).stdout
+    m = re.search(r'(1[0-2]|[1-9])[AB]', text)
+    return m[0] if m else ''
+
+def editor(words, img):
+    songs = []
+    for y, text in lines([w for w in words if w['x'] > 600]):
+        m = re.search(r'(\d{2,3})\s*[bh]pm', text, re.I)
+        if not m:
+            continue
+        right = max(w['r'] for w in words if abs(w['y'] - y) < 22)
+        left = [w for w in words if right * .205 < w['x'] < right * .8 and -30 < w['y'] - y < 80]
+        rows = [t for _, t in lines(left)]
+        if len(rows) >= 2:
+            songs.append({'t': rows[0], 'a': rows[1], 'bpm': int(m[1]), 'key': read_key(img, right, y)})
+    return songs[:2]
+
+def player(words):
+    for y, text in reversed(lines(words)):
+        if re.search(r'-\d{1,2}:\d\d', text):
+            above = [w for w in words if y - 330 < w['y'] < y - 95 and w['x'] < 960]
+            rows = [(p, t) for p, t in lines(above) if re.search(r'\w{2}', t)]
+            if len(rows) >= 2 and rows[-2][1]:
+                return {'t': rows[-2][1], 'a': rows[-1][1]}
+    return None
+
+def same(a, b):
+    return difflib.SequenceMatcher(None, a['t'].lower(), b['t'].lower()).ratio() > .8
+
+def frame(path, at, d):
+    img = f'{d}/f.png'
+    subprocess.run(['ffmpeg', '-y', '-v', 'error', '-ss', str(at), '-i', path, '-frames:v', '1', '-vf', 'scale=1180:-2,format=gray,negate', img], check=True)
+    return ocr(img), img
+
+def read_screen(path, d):
+    length, seen = length_of(path), {}
+    for part in (.05, .93, .5, .3, .7):
+        words, img = frame(path, length * part, d)
+        songs = editor(words, img)
+        if len(songs) == 2:
+            return songs
+        song = player(words)
+        if song:
+            seen[part] = song
+            first, last = seen[min(seen)], seen[max(seen)]
+            if not same(first, last):
+                return [first, last]
+    return [seen[min(seen)]] if seen else []
+
+async def listen(path, d):
+    length = length_of(path)
+    shazam, hits = Shazam(), {}
+    async def one(start, rate):
+        clip = f'{d}/{start:.0f}_{rate}.wav'
+        subprocess.run(['ffmpeg', '-y', '-v', 'error', '-ss', str(start), '-t', '10', '-i', path, '-vn', '-ac', '1', '-af', f'aresample=44100,asetrate={int(44100 * rate)},aresample=44100', clip], check=True)
+        try:
+            t = (await asyncio.wait_for(shazam.recognize(clip), 25)).get('track')
+            if t:
+                hits.setdefault(t['title'], (start, t['subtitle']))
+        except Exception as e:
+            app.logger.warning('Shazam: %r', e)
+    end = max(length - 10, 0)
+    for starts, rate in (((0, end), 1), ((end * .25, end * .75, end * .5), 1), ((0, end), .87), ((0, end), 1.15)):
+        await asyncio.gather(*(one(x, rate) for x in starts))
+        if len(hits) >= 2:
+            break
+    ordered = sorted(hits.items(), key=lambda h: h[1][0])
+    return [{'t': t, 'a': v[1]} for t, v in ordered]
+
+async def recognize(path, d):
+    try:
+        screen = read_screen(path, d)
+    except Exception as e:
+        app.logger.warning('Beeld: %r', e)
+        screen = []
+    if len(screen) == 2:
+        return screen
+    heard = await listen(path, d)
+    if len(heard) >= 2:
+        return [heard[0], heard[-1]]
+    have = {s['t'].lower() for s in heard}
+    return (heard + [s for s in screen if s['t'].lower() not in have])[:2]
+
+@app.get('/analyze')
+def analyze():
+    url = request.args.get('url', '')
+    host = urlparse(url).hostname or ''
+    if not (host == 'tiktok.com' or host.endswith('.tiktok.com')):
+        return jsonify(error='Geen TikTok-link'), 400
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            path, via = download(url, d)
+        except Exception:
+            return jsonify(error='Ophalen van de video mislukt'), 502
+        try:
+            return jsonify(songs=[add_bpm(x) for x in asyncio.run(recognize(path, d))], via=via)
+        except Exception as e:
+            app.logger.exception(e)
+            return jsonify(error=f'Herkennen mislukt: {e}'[:120]), 500
